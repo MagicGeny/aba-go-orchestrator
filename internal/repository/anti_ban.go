@@ -97,11 +97,11 @@ func (r *PostgresRepository) GetOrCreateTenantDailyQuota(ctx context.Context, te
 
 	var q domain.TenantDailyQuota
 	err = r.pool.QueryRow(ctx, `
-		SELECT tenant_id, quota_date, cold_limit, cold_used, warm_used, last_cold_publish_at, created_at, updated_at
+		SELECT tenant_id, quota_date, cold_limit, cold_used, warm_used, last_cold_publish_at, last_warm_publish_at, created_at, updated_at
 		FROM tenant_daily_quotas
 		WHERE tenant_id = $1 AND quota_date = $2::date`,
 		tenantID, date).Scan(
-		&q.TenantID, &q.QuotaDate, &q.ColdLimit, &q.ColdUsed, &q.WarmUsed, &q.LastColdPublishAt, &q.CreatedAt, &q.UpdatedAt,
+		&q.TenantID, &q.QuotaDate, &q.ColdLimit, &q.ColdUsed, &q.WarmUsed, &q.LastColdPublishAt, &q.LastWarmPublishAt, &q.CreatedAt, &q.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("load tenant daily quota: %w", err)
@@ -577,6 +577,37 @@ func (r *PostgresRepository) TryReserveColdSlot(ctx context.Context, tenantID uu
 		    OR last_cold_publish_at + make_interval(secs => $4::int) <= $3
 		  )`,
 		tenantID, quotaDateParam(quotaDate), at, secs)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// TryReserveWarmSlot atomically claims the next warm send slot in a single
+// UPDATE, so concurrent orchestrator instances can never reserve two sends
+// before the interval elapses. It succeeds only when warmDailyLimit is not
+// exhausted and the previous reserved slot (if any) is at least minInterval
+// old; the first warm send of the day (last_warm_publish_at IS NULL) is
+// allowed immediately, delay-free. The slot timestamp is updated here, but
+// warm_used is deliberately NOT incremented: that happens via
+// IncrementWarmUsed only after the task actually reaches the outbox.
+func (r *PostgresRepository) TryReserveWarmSlot(ctx context.Context, tenantID uuid.UUID, quotaDate time.Time, at time.Time, minInterval time.Duration, warmDailyLimit int) (bool, error) {
+	secs := int64(minInterval / time.Second)
+	if secs < 0 {
+		secs = 0
+	}
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE tenant_daily_quotas
+		SET last_warm_publish_at = $3,
+		    updated_at = NOW()
+		WHERE tenant_id = $1
+		  AND quota_date = $2::date
+		  AND warm_used < $5::int
+		  AND (
+		    last_warm_publish_at IS NULL
+		    OR last_warm_publish_at + make_interval(secs => $4::int) <= $3
+		  )`,
+		tenantID, quotaDateParam(quotaDate), at, secs, warmDailyLimit)
 	if err != nil {
 		return false, err
 	}

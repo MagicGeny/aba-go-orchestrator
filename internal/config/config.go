@@ -11,6 +11,13 @@ import (
 	_ "time/tzdata"
 )
 
+// defaultIntervalSeconds is the fallback send-spacing value (1 second).
+// Intervals are always whole seconds and never smaller than this, so the
+// spacing between sends can never become zero or negative.
+const defaultIntervalSeconds = 1
+
+const secondsPerMinute = 60
+
 type Config struct {
 	LimitColdMin           int
 	LimitColdMax           int
@@ -18,10 +25,10 @@ type Config struct {
 	LimitWarmDaily         int
 	WorkWindowStart        string
 	WorkWindowEnd          string
-	IntervalColdMinMinutes int
-	IntervalColdMaxMinutes int
-	IntervalWarmMinMinutes int
-	IntervalWarmMaxMinutes int
+	IntervalColdMinSeconds int
+	IntervalColdMaxSeconds int
+	IntervalWarmMinSeconds int
+	IntervalWarmMaxSeconds int
 	WorkWindowStartHour    int
 	WorkWindowStartMinute  int
 	WorkWindowEndHour      int
@@ -47,10 +54,10 @@ func LoadFromEnv() Config {
 		LimitWarmDaily:         envInt("LIMIT_WARM_DAILY", 500),
 		WorkWindowStart:        envString("WORK_WINDOW_START", "10:01"),
 		WorkWindowEnd:          envString("WORK_WINDOW_END", "20:50"),
-		IntervalColdMinMinutes: envInt("INTERVAL_COLD_MIN_MINUTES", 1),
-		IntervalColdMaxMinutes: envInt("INTERVAL_COLD_MAX_MINUTES", 5),
-		IntervalWarmMinMinutes: envInt("INTERVAL_WARM_MIN_MINUTES", 1),
-		IntervalWarmMaxMinutes: envInt("INTERVAL_WARM_MAX_MINUTES", 1),
+		IntervalColdMinSeconds: envIntervalSeconds("INTERVAL_COLD_MIN_SECONDS", "INTERVAL_COLD_MIN_MINUTES"),
+		IntervalColdMaxSeconds: envIntervalSeconds("INTERVAL_COLD_MAX_SECONDS", "INTERVAL_COLD_MAX_MINUTES"),
+		IntervalWarmMinSeconds: envIntervalSeconds("INTERVAL_WARM_MIN_SECONDS", "INTERVAL_WARM_MIN_MINUTES"),
+		IntervalWarmMaxSeconds: envIntervalSeconds("INTERVAL_WARM_MAX_SECONDS", "INTERVAL_WARM_MAX_MINUTES"),
 		Location:               loadLocation(),
 		DisableAutoPolling:     envBool("DISABLE_AUTO_POLLING", true),
 		MaxRetryAttempts:       envInt("MAX_RETRY_ATTEMPTS", 3),
@@ -61,10 +68,10 @@ func LoadFromEnv() Config {
 	}
 	cfg.UnsubscribeSet = buildUnsubscribeSet(cfg.UnsubscribeVariants)
 	parseWorkWindow(&cfg)
-	log.Printf("config: timezone=%s work_window=%s-%s cold_interval=%d-%d min warm_interval=%d-%d min",
+	log.Printf("config: timezone=%s work_window=%s-%s cold_interval=%d-%d sec warm_interval=%d-%d sec",
 		cfg.Location.String(), cfg.WorkWindowStart, cfg.WorkWindowEnd,
-		cfg.IntervalColdMinMinutes, cfg.IntervalColdMaxMinutes,
-		cfg.IntervalWarmMinMinutes, cfg.IntervalWarmMaxMinutes)
+		cfg.IntervalColdMinSeconds, cfg.IntervalColdMaxSeconds,
+		cfg.IntervalWarmMinSeconds, cfg.IntervalWarmMaxSeconds)
 	return cfg
 }
 
@@ -75,30 +82,35 @@ func (c Config) IsWithinWorkWindow(now time.Time) bool {
 	return !local.Before(start) && local.Before(end)
 }
 
+// RandomColdInterval returns a random whole-second duration between
+// IntervalColdMinSeconds and IntervalColdMaxSeconds (inclusive). When max < min
+// the minimum wins, and values below 1 second fall back to the 1-second default,
+// so the result is never zero or negative.
 func (c Config) RandomColdInterval() time.Duration {
-	min := c.IntervalColdMinMinutes
-	max := c.IntervalColdMaxMinutes
-	if max < min {
-		max = min
-	}
-	minutes := min
-	if max > min {
-		minutes = min + rand.Intn(max-min+1)
-	}
-	return time.Duration(minutes) * time.Minute
+	return randomIntervalSeconds(c.IntervalColdMinSeconds, c.IntervalColdMaxSeconds)
 }
 
+// RandomWarmInterval returns a random whole-second duration between
+// IntervalWarmMinSeconds and IntervalWarmMaxSeconds (inclusive), independent of
+// the cold interval. When max < min the minimum wins, and values below 1 second
+// fall back to the 1-second default.
 func (c Config) RandomWarmInterval() time.Duration {
-	min := c.IntervalWarmMinMinutes
-	max := c.IntervalWarmMaxMinutes
-	if max < min {
-		max = min
+	return randomIntervalSeconds(c.IntervalWarmMinSeconds, c.IntervalWarmMaxSeconds)
+}
+
+// randomIntervalSeconds picks a random whole-second value in [minSeconds, maxSeconds].
+func randomIntervalSeconds(minSeconds, maxSeconds int) time.Duration {
+	if minSeconds < defaultIntervalSeconds {
+		minSeconds = defaultIntervalSeconds
 	}
-	minutes := min
-	if max > min {
-		minutes = min + rand.Intn(max-min+1)
+	if maxSeconds < minSeconds {
+		maxSeconds = minSeconds
 	}
-	return time.Duration(minutes) * time.Minute
+	seconds := minSeconds
+	if maxSeconds > minSeconds {
+		seconds = minSeconds + rand.Intn(maxSeconds-minSeconds+1)
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (c Config) RetryDelay() time.Duration {
@@ -190,6 +202,30 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// envIntervalSeconds loads a send-spacing interval in whole seconds.
+// The new secondsKey variable (INTERVAL_*_SECONDS) has priority. When it is
+// absent, the legacy minutesKey variable (INTERVAL_*_MINUTES), if set, is
+// converted to seconds for backward compatibility with existing .env files.
+// Missing or invalid values (not a number, < 1 second) fall back to the
+// 1-second default so the configured spacing is never zero or negative.
+func envIntervalSeconds(secondsKey, legacyMinutesKey string) int {
+	if v := strings.TrimSpace(os.Getenv(secondsKey)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= defaultIntervalSeconds {
+			return n
+		}
+		log.Printf("config: invalid %s=%q (must be an integer >= 1 second); using default %ds",
+			secondsKey, v, defaultIntervalSeconds)
+		return defaultIntervalSeconds
+	}
+	if v := strings.TrimSpace(os.Getenv(legacyMinutesKey)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= defaultIntervalSeconds {
+			return n * secondsPerMinute
+		}
+		log.Printf("config: invalid %s=%q; using default %ds", legacyMinutesKey, v, defaultIntervalSeconds)
+	}
+	return defaultIntervalSeconds
 }
 
 func envBool(key string, fallback bool) bool {

@@ -265,6 +265,9 @@ type TenantDailyQuota struct {
 	ColdUsed          int        `json:"cold_used"`
 	WarmUsed          int        `json:"warm_used"`
 	LastColdPublishAt *time.Time `json:"last_cold_publish_at,omitempty"`
+	// LastWarmPublishAt tracks the last reserved warm slot independently of
+	// cold: the warm interval must never reuse the cold timestamp.
+	LastWarmPublishAt *time.Time `json:"last_warm_publish_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
 }
@@ -444,6 +447,12 @@ type CampaignRepository interface {
 	// TryReserveColdSlot atomically takes a cold send slot if the daily limit
 	// and minInterval have been satisfied. Returns false when the tenant must wait.
 	TryReserveColdSlot(ctx context.Context, tenantID uuid.UUID, quotaDate time.Time, at time.Time, minInterval time.Duration) (bool, error)
+	// TryReserveWarmSlot atomically takes a warm send slot if warmDailyLimit
+	// is not exhausted and minInterval has passed since the previous warm
+	// send (the first warm send of the day is allowed immediately). It claims
+	// the time slot only: warm_used is incremented separately (after the
+	// task actually reaches the outbox). Returns false when the tenant must wait.
+	TryReserveWarmSlot(ctx context.Context, tenantID uuid.UUID, quotaDate time.Time, at time.Time, minInterval time.Duration, warmDailyLimit int) (bool, error)
 	IncrementWarmUsed(ctx context.Context, tenantID uuid.UUID, quotaDate time.Time) error
 }
 
